@@ -8,6 +8,8 @@ const child_process = require("node:child_process");
 const assert = require("node:assert");
 const { attach, findNvim } = require("neovim");
 
+const nvim = attach({ socket: "/tmp/nvim.sock" });
+
 async function main() {
 	console.log("Checking accessibility permissions...");
 
@@ -23,18 +25,23 @@ async function main() {
 
 	// Get the current focused element
 	const current = getFocusedElementInfo();
-	console.log("Current focused element:", current);
-	if (current?.text) {
-		console.log("📝 Text content:", current.text);
+	if (current) {
+		// console.log(current, "\n");
+
+		const buf = await nvim.buffer;
+		await buf.setLines(current.text?.split("\n") ?? [], { start: 0, end: -1 });
 	}
-	console.log("");
 
 	// Create an observer for real-time focus changes
 	const observer = new AccessibilityObserver();
 
 	// Listen for focus change events
-	observer.on("focusChanged", (info) => {
-		console.log(info, "\n");
+	observer.on("focusChanged", async (info) => {
+		// console.log(info, "\n");
+		if (info.text !== null) {
+			const buf = await nvim.buffer;
+			await buf.setLines(info.text?.split("\n") ?? [], { start: 0, end: -1 });
+		}
 	});
 
 	observer.on("error", (err) => {

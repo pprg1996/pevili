@@ -81,7 +81,9 @@ func getAppInfoFromElement(_ element: AXUIElement) -> [String: Any]? {
 }
 
 /// Extracts text content from an accessibility element.
-/// Tries multiple attributes that commonly contain text.
+/// Tries multiple attributes that commonly contain actual text content.
+/// Note: kAXDescriptionAttribute is intentionally excluded as it contains
+/// accessibility hints rather than actual content.
 func getTextFromElement(_ element: AXUIElement) -> String? {
   // Try kAXValueAttribute first (used by text fields, text areas, etc.)
   if let value: String = attributeValue(for: kAXValueAttribute as String, from: element) {
@@ -94,14 +96,6 @@ func getTextFromElement(_ element: AXUIElement) -> String? {
   if let title: String = attributeValue(for: kAXTitleAttribute as String, from: element) {
     if !title.isEmpty {
       return title
-    }
-  }
-
-  // Try kAXDescriptionAttribute (used by some elements)
-  if let description: String = attributeValue(for: kAXDescriptionAttribute as String, from: element)
-  {
-    if !description.isEmpty {
-      return description
     }
   }
 
