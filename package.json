@@ -1,0 +1,30 @@
+{
+	"name": "pevili",
+	"version": "1.0.0",
+	"description": "macOS Accessibility API bindings for Node.js - real-time focus change detection",
+	"main": "index.js",
+	"scripts": {
+		"build": "swiftc -emit-library -o libaccessibility.dylib accessibility-lib.swift -framework AppKit -framework ApplicationServices",
+		"example": "node example.js",
+		"test": "echo \"Error: no test specified\" && exit 1"
+	},
+	"keywords": [
+		"accessibility",
+		"macos",
+		"focus",
+		"a11y"
+	],
+	"author": "",
+	"license": "ISC",
+	"type": "commonjs",
+	"dependencies": {
+		"koffi": "^2.9.0",
+		"neovim": "^5.4.0"
+	},
+	"os": [
+		"darwin"
+	],
+	"engines": {
+		"node": ">=18.0.0"
+	}
+}
