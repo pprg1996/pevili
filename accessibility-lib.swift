@@ -80,6 +80,43 @@ func getAppInfoFromElement(_ element: AXUIElement) -> [String: Any]? {
   return appInfo
 }
 
+/// Extracts text content from an accessibility element.
+/// Tries multiple attributes that commonly contain text.
+func getTextFromElement(_ element: AXUIElement) -> String? {
+  // Try kAXValueAttribute first (used by text fields, text areas, etc.)
+  if let value: String = attributeValue(for: kAXValueAttribute as String, from: element) {
+    if !value.isEmpty {
+      return value
+    }
+  }
+
+  // Try kAXTitleAttribute (used by buttons, menu items, etc.)
+  if let title: String = attributeValue(for: kAXTitleAttribute as String, from: element) {
+    if !title.isEmpty {
+      return title
+    }
+  }
+
+  // Try kAXDescriptionAttribute (used by some elements)
+  if let description: String = attributeValue(for: kAXDescriptionAttribute as String, from: element)
+  {
+    if !description.isEmpty {
+      return description
+    }
+  }
+
+  // Try kAXSelectedTextAttribute (for text selections)
+  if let selectedText: String = attributeValue(
+    for: kAXSelectedTextAttribute as String, from: element)
+  {
+    if !selectedText.isEmpty {
+      return selectedText
+    }
+  }
+
+  return nil
+}
+
 /// Gets information about a focused element and returns it as a dictionary.
 func getFocusedElementInfoDict(element: AXUIElement?) -> [String: Any]? {
   var targetElement: AXUIElement
@@ -115,6 +152,11 @@ func getFocusedElementInfoDict(element: AXUIElement?) -> [String: Any]? {
     "role": role,
     "roleDescription": roleDescription,
   ]
+
+  // Add text content if available
+  if let text = getTextFromElement(targetElement) {
+    result["text"] = text
+  }
 
   if let appInfo = appInfo {
     result["app"] = appInfo

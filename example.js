@@ -1,63 +1,101 @@
-const { checkPermissions, getFocusedElementInfo, AccessibilityObserver } = require('./index');
+const {
+	checkPermissions,
+	getFocusedElementInfo,
+	AccessibilityObserver,
+} = require("./index");
+
+const child_process = require("node:child_process");
+const assert = require("node:assert");
+const { attach, findNvim } = require("neovim");
 
 async function main() {
-  console.log('Checking accessibility permissions...');
-  
-  if (!checkPermissions()) {
-    console.error('❌ Accessibility permissions not granted.');
-    console.error('   Please enable in: System Settings > Privacy & Security > Accessibility');
-    process.exit(1);
-  }
-  
-  console.log('✅ Accessibility permissions granted\n');
+	console.log("Checking accessibility permissions...");
 
-  // Get the current focused element
-  const current = getFocusedElementInfo();
-  console.log('Current focused element:', current);
-  console.log('');
+	if (!checkPermissions()) {
+		console.error("❌ Accessibility permissions not granted.");
+		console.error(
+			"   Please enable in: System Settings > Privacy & Security > Accessibility",
+		);
+		process.exit(1);
+	}
 
-  // Create an observer for real-time focus changes
-  const observer = new AccessibilityObserver();
+	console.log("✅ Accessibility permissions granted\n");
 
-  // Listen for focus change events
-  observer.on('focusChanged', (info) => {
-    console.log('🔄 Focus changed:', info);
-  });
+	// Get the current focused element
+	const current = getFocusedElementInfo();
+	console.log("Current focused element:", current);
+	if (current?.text) {
+		console.log("📝 Text content:", current.text);
+	}
+	console.log("");
 
-  observer.on('error', (err) => {
-    console.error('Error:', err.message);
-  });
+	// Create an observer for real-time focus changes
+	const observer = new AccessibilityObserver();
 
-  observer.on('started', () => {
-    console.log('👀 Started observing focus changes...');
-    console.log('   Switch between apps and UI elements to see events.');
-    console.log('   Press Ctrl+C to exit.\n');
-  });
+	// Listen for focus change events
+	observer.on("focusChanged", (info) => {
+		console.log(info, "\n");
+	});
 
-  observer.on('stopped', () => {
-    console.log('🛑 Stopped observing');
-  });
+	observer.on("error", (err) => {
+		console.error("Error:", err.message);
+	});
 
-  // Start observing
-  try {
-    await observer.start();
-  } catch (err) {
-    console.error('Failed to start observer:', err.message);
-    process.exit(1);
-  }
+	observer.on("started", () => {
+		console.log("👀 Started observing focus changes...");
+		console.log("   Switch between apps and UI elements to see events.");
+		console.log("   Press Ctrl+C to exit.\n");
+	});
 
-  // Graceful shutdown
-  process.on('SIGINT', () => {
-    console.log('\n');
-    observer.stop();
-    process.exit(0);
-  });
+	observer.on("stopped", () => {
+		console.log("🛑 Stopped observing");
+	});
 
-  process.on('SIGTERM', () => {
-    observer.stop();
-    process.exit(0);
-  });
+	// Start observing
+	try {
+		await observer.start();
+	} catch (err) {
+		console.error("Failed to start observer:", err.message);
+		process.exit(1);
+	}
+
+	// Graceful shutdown
+	process.on("SIGINT", () => {
+		console.log("\n");
+		observer.stop();
+		process.exit(0);
+	});
+
+	process.on("SIGTERM", () => {
+		observer.stop();
+		process.exit(0);
+	});
+
+	// const found = findNvim({ orderBy: "desc", minVersion: "0.9.0" });
+	// console.log(found);
+	// const nvim_proc = child_process.spawn(
+	// 	found.matches[0].path,
+	// 	["--clean", "--embed"],
+	// 	{},
+	// );
+	// const nvim = attach({ proc: nvim_proc });
+
+	// const nvim = attach({ socket: "/tmp/nvim.sock" });
+
+	// const buf = await nvim.buffer;
+	// await buf.append(["line1", "line2"]);
+
+	// if (nvim_proc.disconnect) {
+	// 	nvim_proc.disconnect();
+	// }
+
+	// nvim.quit();
+
+	// while (nvim_proc.exitCode === null) {
+	// 	await new Promise((resolve) => setTimeout(resolve, 100));
+	// 	console.log("waiting for Nvim (pid %d) to exit", nvim_proc.pid);
+	// }
+	// console.log("Nvim exit code: %d", nvim_proc.exitCode);
 }
 
 main().catch(console.error);
-
