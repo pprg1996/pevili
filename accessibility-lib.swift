@@ -173,6 +173,11 @@ var isObserving = false
 var focusChangeCallback: ((UnsafePointer<CChar>) -> Void)?
 var notificationObservers: [NSObjectProtocol] = []
 
+// Track the currently focused element for value change observation
+var currentFocusedElement: AXUIElement?
+var valueChangeObserver: AXObserver?
+var valueChangeObserverPid: pid_t = 0
+
 // Thread-based observation
 var observerThread: Thread?
 var observerRunLoop: CFRunLoop?
@@ -183,34 +188,89 @@ var eventPipeFd: Int32 = -1
 var eventQueue = DispatchQueue(label: "com.pevili.eventQueue")
 var pendingEvents: [String] = []
 
+// Callback function for value changes on the focused element
+func valueChangedCallback(
+  observer: AXObserver, element: AXUIElement, notification: CFString,
+  refcon: UnsafeMutableRawPointer?
+) {
+  // Emit the updated element info when its value changes
+  if let info = getFocusedElementInfoDict(element: element) {
+    var infoWithType = info
+    infoWithType["eventType"] = "valueChanged"
+    emitFocusInfo(infoWithType)
+  }
+}
+
+// Start observing value changes on a specific element
+func startObservingValueChanges(for element: AXUIElement) {
+  // Stop any existing value change observation
+  stopObservingValueChanges()
+
+  // Get the PID of the element's owning application
+  var pid: pid_t = 0
+  let pidError = AXUIElementGetPid(element, &pid)
+  guard pidError == .success, pid != 0 else {
+    return
+  }
+
+  var observer: AXObserver?
+  let callback: AXObserverCallback = valueChangedCallback
+
+  // Create an observer for value changes
+  let error = AXObserverCreate(pid, callback, &observer)
+  guard error == .success, let obs = observer else {
+    return
+  }
+
+  // Add notification for value changes
+  let notifError = AXObserverAddNotification(
+    obs,
+    element,
+    kAXValueChangedNotification as CFString,
+    nil)
+
+  guard notifError == .success else {
+    return
+  }
+
+  // Add to the observer thread's run loop
+  if let runLoop = observerRunLoop {
+    let runLoopSource = AXObserverGetRunLoopSource(obs)
+    CFRunLoopAddSource(runLoop, runLoopSource, .defaultMode)
+  }
+
+  // Store the observer and element
+  valueChangeObserver = obs
+  valueChangeObserverPid = pid
+  currentFocusedElement = element
+}
+
+// Stop observing value changes
+func stopObservingValueChanges() {
+  if let obs = valueChangeObserver, let runLoop = observerRunLoop {
+    let runLoopSource = AXObserverGetRunLoopSource(obs)
+    CFRunLoopRemoveSource(runLoop, runLoopSource, .defaultMode)
+  }
+  valueChangeObserver = nil
+  valueChangeObserverPid = 0
+  currentFocusedElement = nil
+}
+
 // Callback function for the AXObserver
 func focusChangedCallback(
   observer: AXObserver, element: AXUIElement, notification: CFString,
   refcon: UnsafeMutableRawPointer?
 ) {
-  if let info = getFocusedElementInfoDict(element: element),
-    let jsonData = try? JSONSerialization.data(withJSONObject: info),
-    let jsonString = String(data: jsonData, encoding: .utf8)
-  {
-    // If we have a direct callback, use it
-    if let callback = focusChangeCallback {
-      jsonString.withCString { cString in
-        let length = strlen(cString) + 1
-        let buffer = UnsafeMutablePointer<CChar>.allocate(capacity: length)
-        strcpy(buffer, cString)
-        callback(buffer)
-      }
-    }
+  // Resolve to the actual focused element
+  let resolvedElement = resolveFocusedElement(element: element)
 
-    // If we have a pipe, write to it
-    if eventPipeFd >= 0 {
-      eventQueue.async {
-        pendingEvents.append(jsonString)
-        // Write a single byte to signal Node.js that data is available
-        var byte: UInt8 = 1
-        _ = write(eventPipeFd, &byte, 1)
-      }
-    }
+  // Start observing value changes on the new focused element
+  startObservingValueChanges(for: resolvedElement)
+
+  if let info = getFocusedElementInfoDict(element: element) {
+    var infoWithType = info
+    infoWithType["eventType"] = "focusChanged"
+    emitFocusInfo(infoWithType)
   }
 }
 
@@ -288,8 +348,15 @@ func emitCurrentFocusedElement() {
     for: kAXFocusedUIElementAttribute as String,
     from: systemWideElement)
   {
+    let resolvedElement = resolveFocusedElement(element: focusedElement)
+
+    // Start observing value changes on the initially focused element
+    startObservingValueChanges(for: resolvedElement)
+
     if let info = getFocusedElementInfoDict(element: focusedElement) {
-      emitFocusInfo(info)
+      var infoWithType = info
+      infoWithType["eventType"] = "focusChanged"
+      emitFocusInfo(infoWithType)
     }
   }
 }
@@ -304,13 +371,22 @@ func emitFocusForApp(_ app: NSRunningApplication) {
     for: kAXFocusedUIElementAttribute as String,
     from: appElement)
   {
+    let resolvedElement = resolveFocusedElement(element: focusedElement)
+
+    // Start observing value changes on the focused element
+    startObservingValueChanges(for: resolvedElement)
+
     if let info = getFocusedElementInfoDict(element: focusedElement) {
-      emitFocusInfo(info)
+      var infoWithType = info
+      infoWithType["eventType"] = "focusChanged"
+      emitFocusInfo(infoWithType)
     }
   } else {
     // If no specific focused element, emit info about the app itself
     if let info = getFocusedElementInfoDict(element: appElement) {
-      emitFocusInfo(info)
+      var infoWithType = info
+      infoWithType["eventType"] = "focusChanged"
+      emitFocusInfo(infoWithType)
     }
   }
 }
@@ -427,6 +503,8 @@ func emitFocusForApp(_ app: NSRunningApplication) {
     }
 
     // Cleanup
+    stopObservingValueChanges()
+
     for (_, obs) in observers {
       let runLoopSource = AXObserverGetRunLoopSource(obs)
       CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, .defaultMode)

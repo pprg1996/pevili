@@ -42,8 +42,9 @@ async function main() {
 	});
 
 	observer.on("started", () => {
-		console.log("👀 Started observing focus changes...");
-		console.log("   Switch between apps and UI elements to see events.");
+		console.log("👀 Started observing focus and text changes...");
+		console.log("   Switch between apps and UI elements to see focus events.");
+		console.log("   Type in a text field to see text change events.");
 		console.log("   Press Ctrl+C to exit.\n");
 	});
 
