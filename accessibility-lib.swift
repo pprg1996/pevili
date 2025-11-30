@@ -170,13 +170,11 @@ func getFocusedElementInfoDict(element: AXUIElement?) -> [String: Any]? {
 // Global storage for observers
 var observers = [pid_t: AXObserver]()
 var isObserving = false
-var focusChangeCallback: ((UnsafePointer<CChar>) -> Void)?
 var notificationObservers: [NSObjectProtocol] = []
 
 // Track the currently focused element for value change observation
 var currentFocusedElement: AXUIElement?
 var valueChangeObserver: AXObserver?
-var valueChangeObserverPid: pid_t = 0
 
 // Thread-based observation
 var observerThread: Thread?
@@ -202,31 +200,6 @@ let textEditableRoles: Set<String> = [
   kAXComboBoxRole as String,
   "AXSearchField",
 ]
-
-/// Checks if the currently focused element is a text-editable field
-func isCurrentElementTextEditable() -> Bool {
-  guard let element = currentFocusedElement else {
-    return false
-  }
-
-  // Check the role of the focused element
-  guard let role: String = attributeValue(for: kAXRoleAttribute as String, from: element) else {
-    return false
-  }
-
-  // Check if it's a known text-editable role
-  if textEditableRoles.contains(role) {
-    return true
-  }
-
-  // Also check if the element has the AXEditable trait (for web content, etc.)
-  // Some elements might be editable even if they don't have a standard text role
-  if let isEditable: Bool = attributeValue(for: "AXEditable" as String, from: element), isEditable {
-    return true
-  }
-
-  return false
-}
 
 // Callback for keyboard events
 func keyboardEventCallback(
@@ -413,7 +386,6 @@ func startObservingValueChanges(for element: AXUIElement) {
 
   // Store the observer and element
   valueChangeObserver = obs
-  valueChangeObserverPid = pid
   currentFocusedElement = element
 }
 
@@ -424,7 +396,6 @@ func stopObservingValueChanges() {
     CFRunLoopRemoveSource(runLoop, runLoopSource, .defaultMode)
   }
   valueChangeObserver = nil
-  valueChangeObserverPid = 0
   currentFocusedElement = nil
 }
 
@@ -487,29 +458,19 @@ func observeFocusChangesOnThread(for app: NSRunningApplication) {
   observers[pid] = obs
 }
 
-/// Emits focus change info via the configured callback/pipe
+/// Emits focus change info via the pipe to Node.js
 func emitFocusInfo(_ info: [String: Any]) {
-  guard let jsonData = try? JSONSerialization.data(withJSONObject: info),
+  guard eventPipeFd >= 0,
+    let jsonData = try? JSONSerialization.data(withJSONObject: info),
     let jsonString = String(data: jsonData, encoding: .utf8)
   else {
     return
   }
 
-  if let callback = focusChangeCallback {
-    jsonString.withCString { cString in
-      let length = strlen(cString) + 1
-      let buffer = UnsafeMutablePointer<CChar>.allocate(capacity: length)
-      strcpy(buffer, cString)
-      callback(buffer)
-    }
-  }
-
-  if eventPipeFd >= 0 {
-    eventQueue.async {
-      pendingEvents.append(jsonString)
-      var byte: UInt8 = 1
-      _ = write(eventPipeFd, &byte, 1)
-    }
+  eventQueue.async {
+    pendingEvents.append(jsonString)
+    var byte: UInt8 = 1
+    _ = write(eventPipeFd, &byte, 1)
   }
 }
 
@@ -727,15 +688,6 @@ public func accessibility_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
   ptr?.deallocate()
 }
 
-/// Sets the callback function for focus change notifications.
-/// The callback will receive a JSON string (caller must free with accessibility_free_string).
-@_cdecl("accessibility_set_focus_change_callback")
-public func accessibility_set_focus_change_callback(
-  _ callback: @escaping (UnsafePointer<CChar>) -> Void
-) {
-  focusChangeCallback = callback
-}
-
 /// Sets the file descriptor to write events to.
 /// Node.js can watch this fd for readable events.
 @_cdecl("accessibility_set_event_fd")
@@ -816,33 +768,9 @@ public func accessibility_stop_observing_threaded() -> Int32 {
 
   observerThread = nil
   isObserving = false
-  focusChangeCallback = nil
   eventPipeFd = -1
 
   return 1
-}
-
-// MARK: - Legacy Functions (for backwards compatibility)
-
-/// Starts observing focus changes for all applications (legacy, requires polling).
-/// Returns 1 on success, 0 on failure.
-@_cdecl("accessibility_start_observing")
-public func accessibility_start_observing() -> Int32 {
-  return accessibility_start_observing_threaded()
-}
-
-/// Stops observing focus changes.
-/// Returns 1 on success, 0 on failure.
-@_cdecl("accessibility_stop_observing")
-public func accessibility_stop_observing() -> Int32 {
-  return accessibility_stop_observing_threaded()
-}
-
-/// Processes pending events in the run loop.
-/// No longer needed with threaded approach, kept for compatibility.
-@_cdecl("accessibility_process_events")
-public func accessibility_process_events() {
-  // No-op with threaded approach
 }
 
 // MARK: - Keyboard Capture Functions

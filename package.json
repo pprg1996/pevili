@@ -4,9 +4,7 @@
 	"description": "macOS Accessibility API bindings for Node.js - real-time focus change detection",
 	"main": "index.js",
 	"scripts": {
-		"build": "swiftc -emit-library -o libaccessibility.dylib accessibility-lib.swift -framework AppKit -framework ApplicationServices",
-		"example": "node example.js",
-		"test": "echo \"Error: no test specified\" && exit 1"
+		"build": "swiftc -emit-library -o libaccessibility.dylib accessibility-lib.swift -framework AppKit -framework ApplicationServices"
 	},
 	"keywords": [
 		"accessibility",

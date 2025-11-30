@@ -1,0 +1,1 @@
+Pevili is a tool that allows neovim control every text input in the system

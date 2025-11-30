@@ -86,23 +86,6 @@ function getFocusedElementInfo() {
 }
 
 /**
- * Start capturing keyboard input globally
- * When enabled, keyboard events are intercepted and won't reach the focused app
- * @returns {boolean} - true if started successfully
- */
-function startKeyboardCapture() {
-	return accessibility_start_keyboard_capture() === 1;
-}
-
-/**
- * Stop capturing keyboard input
- * @returns {boolean} - true if stopped successfully
- */
-function stopKeyboardCapture() {
-	return accessibility_stop_keyboard_capture() === 1;
-}
-
-/**
  * AccessibilityObserver - EventEmitter that emits focus change events in real-time
  *
  * Uses a pipe to receive notifications from the Swift library's background thread,
@@ -212,7 +195,7 @@ class AccessibilityObserver extends EventEmitter {
 			return true;
 		}
 
-		const result = startKeyboardCapture();
+		const result = accessibility_start_keyboard_capture() === 1;
 		if (result) {
 			this._keyboardCaptureEnabled = true;
 			this.emit("keyboardCaptureEnabled");
@@ -229,7 +212,7 @@ class AccessibilityObserver extends EventEmitter {
 			return true;
 		}
 
-		const result = stopKeyboardCapture();
+		const result = accessibility_stop_keyboard_capture() === 1;
 		if (result) {
 			this._keyboardCaptureEnabled = false;
 			this.emit("keyboardCaptureDisabled");
@@ -258,19 +241,19 @@ class AccessibilityObserver extends EventEmitter {
 			if (str) {
 				try {
 					const data = JSON.parse(str);
-					const eventType = data.eventType;
+					const { eventType } = data;
 
-					// Emit different events based on type
-					if (
-						eventType === "keyDown" ||
-						eventType === "keyUp" ||
-						eventType === "modifierDown" ||
-						eventType === "modifierUp"
-					) {
-						this.emit(eventType, data);
-					} else {
-						this.emit("focusChanged", data);
-					}
+					// Emit keyboard events by their type, everything else as focusChanged
+					const keyboardEvents = [
+						"keyDown",
+						"keyUp",
+						"modifierDown",
+						"modifierUp",
+					];
+					this.emit(
+						keyboardEvents.includes(eventType) ? eventType : "focusChanged",
+						data,
+					);
 				} catch (e) {
 					this.emit("error", new Error(`Failed to parse event: ${e.message}`));
 				}
@@ -285,7 +268,7 @@ class AccessibilityObserver extends EventEmitter {
 	_cleanup() {
 		// Stop keyboard capture if enabled
 		if (this._keyboardCaptureEnabled) {
-			stopKeyboardCapture();
+			accessibility_stop_keyboard_capture();
 			this._keyboardCaptureEnabled = false;
 		}
 
@@ -370,24 +353,21 @@ const KEY_CODE_MAP = {
 function keyEventToNvimInput(event) {
 	const { keyCode, characters, modifiers = [] } = event;
 
-	let key = null;
-
-	// Check if it's a special key
-	if (KEY_CODE_MAP[keyCode]) {
-		key = KEY_CODE_MAP[keyCode];
-	} else if (characters && characters.length > 0) {
-		// Use the character directly
-		key = characters;
-
+	// Check if it's a special key or use the character directly
+	let key = KEY_CODE_MAP[keyCode];
+	if (!key && characters?.length > 0) {
 		// Escape special characters for Neovim
-		if (key === "<") key = "<lt>";
-		else if (key === "\\") key = "<Bslash>";
-		else if (key === "|") key = "<Bar>";
+		key =
+			characters === "<"
+				? "<lt>"
+				: characters === "\\"
+					? "<Bslash>"
+					: characters === "|"
+						? "<Bar>"
+						: characters;
 	}
 
-	if (!key) {
-		return null;
-	}
+	if (!key) return null;
 
 	// Handle modifiers
 	const hasControl = modifiers.includes("control");
@@ -395,33 +375,21 @@ function keyEventToNvimInput(event) {
 	const hasAlt = modifiers.includes("option");
 	const hasShift = modifiers.includes("shift");
 
-	// Build the key notation with modifiers
+	// Build modifier prefix
+	let prefix = "";
+	if (hasControl) prefix += "C-";
+	if (hasMeta) prefix += "D-";
+	if (hasAlt) prefix += "A-";
+
 	// For special keys (in angle brackets), add modifiers inside
 	if (key.startsWith("<") && key.endsWith(">")) {
 		const keyName = key.slice(1, -1);
-		let prefix = "";
-		if (hasControl) prefix += "C-";
-		if (hasMeta) prefix += "D-";
-		if (hasAlt) prefix += "A-";
 		if (hasShift && keyName.length > 1) prefix += "S-"; // Only add S- for special keys
-
-		if (prefix) {
-			return `<${prefix}${keyName}>`;
-		}
-		return key;
+		return prefix ? `<${prefix}${keyName}>` : key;
 	}
 
 	// For regular characters with modifiers
-	if (hasControl || hasMeta || hasAlt) {
-		let prefix = "";
-		if (hasControl) prefix += "C-";
-		if (hasMeta) prefix += "D-";
-		if (hasAlt) prefix += "A-";
-
-		return `<${prefix}${key}>`;
-	}
-
-	return key;
+	return prefix ? `<${prefix}${key}>` : key;
 }
 
 async function main() {
