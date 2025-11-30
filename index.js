@@ -1,7 +1,7 @@
 const koffi = require("koffi");
-const { EventEmitter } = require("events");
-const fs = require("fs");
-const path = require("path");
+const { EventEmitter } = require("node:events");
+const fs = require("node:fs");
+const path = require("node:path");
 const { attach } = require("neovim");
 
 // Load the dynamic library
