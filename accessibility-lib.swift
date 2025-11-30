@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-// MARK: - Internal Helper Functions
+// Internal Helper Functions
 
 /// Ensures the process has permission to query the Accessibility API.
 /// If permission isn't granted, the system prompt is triggered.
@@ -165,7 +165,7 @@ func getFocusedElementInfoDict(element: AXUIElement?) -> [String: Any]? {
   return result
 }
 
-// MARK: - Global State
+// Global State
 
 // Global storage for observers
 var observers = [pid_t: AXObserver]()
@@ -186,7 +186,7 @@ var eventPipeFd: Int32 = -1
 var eventQueue = DispatchQueue(label: "com.pevili.eventQueue")
 var pendingEvents: [String] = []
 
-// MARK: - Keyboard Capture State
+// Keyboard Capture State
 
 var keyboardEventTap: CFMachPort?
 var keyboardRunLoopSource: CFRunLoopSource?
@@ -653,7 +653,7 @@ func emitFocusForApp(_ app: NSRunningApplication) {
   }
 }
 
-// MARK: - C-Compatible FFI Functions
+// C-Compatible FFI Functions
 
 /// Checks if accessibility permissions are granted.
 /// Returns 1 if granted, 0 otherwise.
@@ -773,7 +773,7 @@ public func accessibility_stop_observing_threaded() -> Int32 {
   return 1
 }
 
-// MARK: - Keyboard Capture Functions
+// Keyboard Capture Functions
 
 /// Ensures the keyboard event tap is running (creates it if needed).
 /// Returns true on success, false on failure.
