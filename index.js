@@ -1,8 +1,8 @@
 const koffi = require("koffi");
 const { EventEmitter } = require("events");
 const fs = require("fs");
-const net = require("net");
 const path = require("path");
+const { attach } = require("neovim");
 
 // Load the dynamic library
 const libPath = path.join(__dirname, "libaccessibility.dylib");
@@ -39,6 +39,12 @@ const accessibility_start_observing_threaded = lib.func(
 );
 const accessibility_stop_observing_threaded = lib.func(
 	"int accessibility_stop_observing_threaded()",
+);
+const accessibility_start_keyboard_capture = lib.func(
+	"int accessibility_start_keyboard_capture()",
+);
+const accessibility_stop_keyboard_capture = lib.func(
+	"int accessibility_stop_keyboard_capture()",
 );
 
 /**
@@ -80,6 +86,23 @@ function getFocusedElementInfo() {
 }
 
 /**
+ * Start capturing keyboard input globally
+ * When enabled, keyboard events are intercepted and won't reach the focused app
+ * @returns {boolean} - true if started successfully
+ */
+function startKeyboardCapture() {
+	return accessibility_start_keyboard_capture() === 1;
+}
+
+/**
+ * Stop capturing keyboard input
+ * @returns {boolean} - true if stopped successfully
+ */
+function stopKeyboardCapture() {
+	return accessibility_stop_keyboard_capture() === 1;
+}
+
+/**
  * AccessibilityObserver - EventEmitter that emits focus change events in real-time
  *
  * Uses a pipe to receive notifications from the Swift library's background thread,
@@ -91,6 +114,7 @@ class AccessibilityObserver extends EventEmitter {
 		this._isObserving = false;
 		this._readStream = null;
 		this._pipeFds = null;
+		this._keyboardCaptureEnabled = false;
 	}
 
 	/**
@@ -110,10 +134,6 @@ class AccessibilityObserver extends EventEmitter {
 			this.emit("error", err);
 			throw err;
 		}
-
-		// Create a pipe using the pipe() syscall
-		// pipe[0] = read end, pipe[1] = write end
-		const { pipe } = await import("node:child_process").then((m) => m);
 
 		// We need to create a pipe using native bindings
 		// Since koffi can call C functions, let's use it to create a pipe
@@ -176,6 +196,56 @@ class AccessibilityObserver extends EventEmitter {
 	}
 
 	/**
+	 * Enable keyboard capture mode
+	 * When enabled, keyboard events are intercepted and emitted as 'keyDown'/'keyUp' events
+	 * instead of being delivered to the focused application
+	 * @returns {boolean} - true if enabled successfully
+	 */
+	enableKeyboardCapture() {
+		if (!this._isObserving) {
+			throw new Error(
+				"Observer must be started before enabling keyboard capture",
+			);
+		}
+
+		if (this._keyboardCaptureEnabled) {
+			return true;
+		}
+
+		const result = startKeyboardCapture();
+		if (result) {
+			this._keyboardCaptureEnabled = true;
+			this.emit("keyboardCaptureEnabled");
+		}
+		return result;
+	}
+
+	/**
+	 * Disable keyboard capture mode
+	 * @returns {boolean} - true if disabled successfully
+	 */
+	disableKeyboardCapture() {
+		if (!this._keyboardCaptureEnabled) {
+			return true;
+		}
+
+		const result = stopKeyboardCapture();
+		if (result) {
+			this._keyboardCaptureEnabled = false;
+			this.emit("keyboardCaptureDisabled");
+		}
+		return result;
+	}
+
+	/**
+	 * Check if keyboard capture is enabled
+	 * @returns {boolean}
+	 */
+	get isKeyboardCaptureEnabled() {
+		return this._keyboardCaptureEnabled;
+	}
+
+	/**
 	 * Drain all pending events from the queue
 	 * @private
 	 */
@@ -188,7 +258,19 @@ class AccessibilityObserver extends EventEmitter {
 			if (str) {
 				try {
 					const data = JSON.parse(str);
-					this.emit("focusChanged", data);
+					const eventType = data.eventType;
+
+					// Emit different events based on type
+					if (
+						eventType === "keyDown" ||
+						eventType === "keyUp" ||
+						eventType === "modifierDown" ||
+						eventType === "modifierUp"
+					) {
+						this.emit(eventType, data);
+					} else {
+						this.emit("focusChanged", data);
+					}
 				} catch (e) {
 					this.emit("error", new Error(`Failed to parse event: ${e.message}`));
 				}
@@ -201,6 +283,12 @@ class AccessibilityObserver extends EventEmitter {
 	 * @private
 	 */
 	_cleanup() {
+		// Stop keyboard capture if enabled
+		if (this._keyboardCaptureEnabled) {
+			stopKeyboardCapture();
+			this._keyboardCaptureEnabled = false;
+		}
+
 		if (this._readStream) {
 			this._readStream.destroy();
 			this._readStream = null;
@@ -239,8 +327,237 @@ class AccessibilityObserver extends EventEmitter {
 	}
 }
 
-module.exports = {
-	checkPermissions,
-	getFocusedElementInfo,
-	AccessibilityObserver,
+// Map macOS key codes to Neovim key names
+const KEY_CODE_MAP = {
+	// Special keys
+	36: "<CR>", // Return
+	48: "<Tab>", // Tab
+	49: "<Space>", // Space
+	51: "<BS>", // Delete (Backspace)
+	53: "<Esc>", // Escape
+	117: "<Del>", // Forward Delete
+
+	// Arrow keys
+	123: "<Left>",
+	124: "<Right>",
+	125: "<Down>",
+	126: "<Up>",
+
+	// Function keys
+	122: "<F1>",
+	120: "<F2>",
+	99: "<F3>",
+	118: "<F4>",
+	96: "<F5>",
+	97: "<F6>",
+	98: "<F7>",
+	100: "<F8>",
+	101: "<F9>",
+	109: "<F10>",
+	103: "<F11>",
+	111: "<F12>",
+
+	// Navigation
+	115: "<Home>",
+	119: "<End>",
+	116: "<PageUp>",
+	121: "<PageDown>",
 };
+
+/**
+ * Convert a key event to Neovim input notation
+ */
+function keyEventToNvimInput(event) {
+	const { keyCode, characters, modifiers = [] } = event;
+
+	let key = null;
+
+	// Check if it's a special key
+	if (KEY_CODE_MAP[keyCode]) {
+		key = KEY_CODE_MAP[keyCode];
+	} else if (characters && characters.length > 0) {
+		// Use the character directly
+		key = characters;
+
+		// Escape special characters for Neovim
+		if (key === "<") key = "<lt>";
+		else if (key === "\\") key = "<Bslash>";
+		else if (key === "|") key = "<Bar>";
+	}
+
+	if (!key) {
+		return null;
+	}
+
+	// Handle modifiers
+	const hasControl = modifiers.includes("control");
+	const hasMeta = modifiers.includes("command");
+	const hasAlt = modifiers.includes("option");
+	const hasShift = modifiers.includes("shift");
+
+	// Build the key notation with modifiers
+	// For special keys (in angle brackets), add modifiers inside
+	if (key.startsWith("<") && key.endsWith(">")) {
+		const keyName = key.slice(1, -1);
+		let prefix = "";
+		if (hasControl) prefix += "C-";
+		if (hasMeta) prefix += "D-";
+		if (hasAlt) prefix += "A-";
+		if (hasShift && keyName.length > 1) prefix += "S-"; // Only add S- for special keys
+
+		if (prefix) {
+			return `<${prefix}${keyName}>`;
+		}
+		return key;
+	}
+
+	// For regular characters with modifiers
+	if (hasControl || hasMeta || hasAlt) {
+		let prefix = "";
+		if (hasControl) prefix += "C-";
+		if (hasMeta) prefix += "D-";
+		if (hasAlt) prefix += "A-";
+
+		return `<${prefix}${key}>`;
+	}
+
+	return key;
+}
+
+async function main() {
+	const nvim = attach({ socket: "/tmp/nvim.sock" });
+
+	console.log("Checking accessibility permissions...");
+
+	if (!checkPermissions()) {
+		console.error("❌ Accessibility permissions not granted.");
+		console.error(
+			"   Please enable in: System Settings > Privacy & Security > Accessibility",
+		);
+		process.exit(1);
+	}
+
+	console.log("✅ Accessibility permissions granted\n");
+
+	// Get the current focused element
+	const current = getFocusedElementInfo();
+	if (current) {
+		const buf = await nvim.buffer;
+		await buf.setLines(current.text?.split("\n") ?? [], { start: 0, end: -1 });
+	}
+
+	// Create an observer for real-time focus changes
+	const observer = new AccessibilityObserver();
+
+	// Track left Command key presses for double-tap toggle
+	let lastLeftCommandTime = 0;
+	const DOUBLE_TAP_THRESHOLD = 300; // milliseconds
+	const LEFT_COMMAND_KEYCODE = 55; // Left Command key
+
+	// Listen for focus change events
+	observer.on("focusChanged", async (info) => {
+		if (info.isTextEditable) {
+			console.log(
+				`📝 Text field focused: ${info.roleDescription} (capturing input)`,
+			);
+		} else {
+			console.log(
+				`👆 Non-text element focused: ${info.roleDescription} (input passthrough)`,
+			);
+		}
+
+		if (info.text !== null) {
+			const buf = await nvim.buffer;
+			await buf.setLines(info.text?.split("\n") ?? [], { start: 0, end: -1 });
+		}
+	});
+
+	// Listen for modifier key events to detect double-tap of left Command
+	observer.on("modifierUp", (event) => {
+		// Check for double-tap of left Command to toggle keyboard capture
+		if (event.keyCode === LEFT_COMMAND_KEYCODE) {
+			const now = Date.now();
+			if (now - lastLeftCommandTime < DOUBLE_TAP_THRESHOLD) {
+				// Double-tap detected, toggle keyboard capture
+				if (observer.isKeyboardCaptureEnabled) {
+					observer.disableKeyboardCapture();
+				} else {
+					observer.enableKeyboardCapture();
+				}
+				lastLeftCommandTime = 0; // Reset to prevent triple-tap triggering
+				return;
+			}
+			lastLeftCommandTime = now;
+		}
+	});
+
+	// Listen for key events and send them to Neovim
+	observer.on("keyDown", async (event) => {
+		// Only send to Neovim if the event was captured (not passed through to the app)
+		if (!event.captured) {
+			return;
+		}
+
+		const nvimInput = keyEventToNvimInput(event);
+		if (nvimInput) {
+			try {
+				await nvim.input(nvimInput);
+			} catch (err) {
+				console.error("Failed to send key to Neovim:", err.message);
+			}
+		}
+	});
+
+	observer.on("error", (err) => {
+		console.error("Error:", err.message);
+	});
+
+	observer.on("started", () => {
+		console.log("👀 Started observing focus and text changes...");
+		console.log("   Switch between apps and UI elements to see focus events.");
+		console.log("   Type in a text field to see text change events.");
+		console.log("   Press left Command twice to toggle keyboard capture.");
+		console.log("   Press Ctrl+C to exit.\n");
+	});
+
+	observer.on("keyboardCaptureEnabled", () => {
+		console.log("⌨️  Keyboard capture enabled - all input goes to Neovim");
+	});
+
+	observer.on("keyboardCaptureDisabled", () => {
+		console.log("⌨️  Keyboard capture disabled");
+	});
+
+	observer.on("stopped", () => {
+		console.log("🛑 Stopped observing");
+	});
+
+	// Start observing
+	try {
+		await observer.start();
+	} catch (err) {
+		console.error("Failed to start observer:", err.message);
+		process.exit(1);
+	}
+
+	// Enable keyboard capture to redirect all input to Neovim
+	try {
+		observer.enableKeyboardCapture();
+	} catch (err) {
+		console.error("Failed to enable keyboard capture:", err.message);
+	}
+
+	// Graceful shutdown
+	process.on("SIGINT", () => {
+		console.log("\n");
+		observer.stop();
+		process.exit(0);
+	});
+
+	process.on("SIGTERM", () => {
+		observer.stop();
+		process.exit(0);
+	});
+}
+
+main().catch(console.error);

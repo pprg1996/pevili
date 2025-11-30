@@ -142,9 +142,15 @@ func getFocusedElementInfoDict(element: AXUIElement?) -> [String: Any]? {
       for: kAXRoleDescriptionAttribute as String,
       from: targetElement) ?? "No description"
 
+  // Check if the element is text-editable
+  let isEditable =
+    textEditableRoles.contains(role)
+    || (attributeValue(for: "AXEditable" as String, from: targetElement) as Bool? ?? false)
+
   var result: [String: Any] = [
     "role": role,
     "roleDescription": roleDescription,
+    "isTextEditable": isEditable,
   ]
 
   // Add text content if available
@@ -181,6 +187,178 @@ var shouldStopThread = false
 var eventPipeFd: Int32 = -1
 var eventQueue = DispatchQueue(label: "com.pevili.eventQueue")
 var pendingEvents: [String] = []
+
+// MARK: - Keyboard Capture State
+
+var keyboardEventTap: CFMachPort?
+var keyboardRunLoopSource: CFRunLoopSource?
+var isKeyboardCaptureEnabled = false
+var keyboardCaptureRunLoop: CFRunLoop?
+
+// Roles that represent text-editable elements
+let textEditableRoles: Set<String> = [
+  kAXTextFieldRole as String,
+  kAXTextAreaRole as String,
+  kAXComboBoxRole as String,
+  "AXSearchField",
+]
+
+/// Checks if the currently focused element is a text-editable field
+func isCurrentElementTextEditable() -> Bool {
+  guard let element = currentFocusedElement else {
+    return false
+  }
+
+  // Check the role of the focused element
+  guard let role: String = attributeValue(for: kAXRoleAttribute as String, from: element) else {
+    return false
+  }
+
+  // Check if it's a known text-editable role
+  if textEditableRoles.contains(role) {
+    return true
+  }
+
+  // Also check if the element has the AXEditable trait (for web content, etc.)
+  // Some elements might be editable even if they don't have a standard text role
+  if let isEditable: Bool = attributeValue(for: "AXEditable" as String, from: element), isEditable {
+    return true
+  }
+
+  return false
+}
+
+// Callback for keyboard events
+func keyboardEventCallback(
+  proxy: CGEventTapProxy,
+  type: CGEventType,
+  event: CGEvent,
+  refcon: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+  // Handle tap disabled event
+  if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+    // Re-enable the tap
+    if let tap = keyboardEventTap {
+      CGEvent.tapEnable(tap: tap, enable: true)
+    }
+    return Unmanaged.passRetained(event)
+  }
+
+  // Handle flagsChanged events for modifier keys (like Command)
+  if type == .flagsChanged {
+    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+    let flags = event.flags
+
+    // Left Command key has keyCode 55
+    // We detect press/release by checking if the command flag is set
+    let isCommandPressed = flags.contains(.maskCommand)
+
+    var keyInfo: [String: Any] = [
+      "eventType": isCommandPressed ? "modifierDown" : "modifierUp",
+      "keyCode": Int(keyCode),
+      "captured": false,  // Modifier events are never captured
+    ]
+
+    // Add which modifier changed
+    var modifiers: [String] = []
+    if flags.contains(.maskShift) {
+      modifiers.append("shift")
+    }
+    if flags.contains(.maskControl) {
+      modifiers.append("control")
+    }
+    if flags.contains(.maskAlternate) {
+      modifiers.append("option")
+    }
+    if flags.contains(.maskCommand) {
+      modifiers.append("command")
+    }
+    if flags.contains(.maskSecondaryFn) {
+      modifiers.append("fn")
+    }
+
+    if !modifiers.isEmpty {
+      keyInfo["modifiers"] = modifiers
+    }
+
+    // Emit the modifier event (for detecting left Command toggle)
+    emitFocusInfo(keyInfo)
+
+    // Always pass through modifier events
+    return Unmanaged.passRetained(event)
+  }
+
+  // Only handle key down and key up events
+  guard type == .keyDown || type == .keyUp else {
+    return Unmanaged.passRetained(event)
+  }
+
+  let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+  let flags = event.flags
+
+  // Build key event info
+  var keyInfo: [String: Any] = [
+    "eventType": type == .keyDown ? "keyDown" : "keyUp",
+    "keyCode": Int(keyCode),
+    "captured": isKeyboardCaptureEnabled,  // Let JS know if this event was captured
+  ]
+
+  // Get the characters for this key event
+  if let characters = event.keyboardCharacters {
+    keyInfo["characters"] = characters
+  }
+
+  // Add modifier flags
+  var modifiers: [String] = []
+  if flags.contains(.maskShift) {
+    modifiers.append("shift")
+  }
+  if flags.contains(.maskControl) {
+    modifiers.append("control")
+  }
+  if flags.contains(.maskAlternate) {
+    modifiers.append("option")
+  }
+  if flags.contains(.maskCommand) {
+    modifiers.append("command")
+  }
+  if flags.contains(.maskSecondaryFn) {
+    modifiers.append("fn")
+  }
+
+  if !modifiers.isEmpty {
+    keyInfo["modifiers"] = modifiers
+  }
+
+  // Emit the key event (always, so JS can detect toggle even when not capturing)
+  emitFocusInfo(keyInfo)
+
+  // Only consume the event when capture is enabled
+  if isKeyboardCaptureEnabled {
+    // Return nil to consume the event (prevent it from reaching the focused app)
+    return nil
+  } else {
+    // Pass the event through to the focused app
+    return Unmanaged.passRetained(event)
+  }
+}
+
+// Extension to get characters from CGEvent
+extension CGEvent {
+  var keyboardCharacters: String? {
+    var length = 0
+    self.keyboardGetUnicodeString(
+      maxStringLength: 0, actualStringLength: &length, unicodeString: nil)
+
+    guard length > 0 else { return nil }
+
+    var chars = [UniChar](repeating: 0, count: length)
+    self.keyboardGetUnicodeString(
+      maxStringLength: length, actualStringLength: &length, unicodeString: &chars)
+
+    return String(utf16CodeUnits: chars, count: length)
+  }
+}
 
 // Callback function for value changes on the focused element
 func valueChangedCallback(
@@ -619,6 +797,9 @@ public func accessibility_stop_observing_threaded() -> Int32 {
     return 1  // Already stopped
   }
 
+  // Stop keyboard capture completely when stopping the observer
+  stopKeyboardEventTap()
+
   shouldStopThread = true
 
   // Wake up the run loop so it can exit
@@ -662,4 +843,124 @@ public func accessibility_stop_observing() -> Int32 {
 @_cdecl("accessibility_process_events")
 public func accessibility_process_events() {
   // No-op with threaded approach
+}
+
+// MARK: - Keyboard Capture Functions
+
+/// Ensures the keyboard event tap is running (creates it if needed).
+/// Returns true on success, false on failure.
+func ensureKeyboardEventTapRunning() -> Bool {
+  // If event tap already exists, we're good
+  if keyboardEventTap != nil {
+    return true
+  }
+
+  // Check for accessibility permissions (required for event tap)
+  guard ensureAccessibilityPermissions() else {
+    return false
+  }
+
+  // Create an event tap for keyboard events
+  // We tap at the session level to intercept before apps receive events
+  // Include flagsChanged to detect modifier key presses (like Command)
+  let eventMask: CGEventMask =
+    (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+    | (1 << CGEventType.flagsChanged.rawValue)
+
+  guard
+    let eventTap = CGEvent.tapCreate(
+      tap: .cgSessionEventTap,
+      place: .headInsertEventTap,
+      options: .defaultTap,
+      eventsOfInterest: eventMask,
+      callback: keyboardEventCallback,
+      userInfo: nil
+    )
+  else {
+    return false
+  }
+
+  keyboardEventTap = eventTap
+
+  // Create a run loop source and add it to the observer thread's run loop
+  keyboardRunLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
+
+  guard let runLoopSource = keyboardRunLoopSource else {
+    keyboardEventTap = nil
+    return false
+  }
+
+  // Add to the observer run loop if available, otherwise use main run loop
+  if let runLoop = observerRunLoop {
+    CFRunLoopAddSource(runLoop, runLoopSource, .commonModes)
+    keyboardCaptureRunLoop = runLoop
+  } else {
+    CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+    keyboardCaptureRunLoop = CFRunLoopGetMain()
+  }
+
+  // Enable the event tap
+  CGEvent.tapEnable(tap: eventTap, enable: true)
+
+  return true
+}
+
+/// Starts capturing keyboard events globally.
+/// When enabled, keyboard events are intercepted and sent to the callback
+/// instead of being delivered to the focused application.
+/// Returns 1 on success, 0 on failure.
+@_cdecl("accessibility_start_keyboard_capture")
+public func accessibility_start_keyboard_capture() -> Int32 {
+  guard !isKeyboardCaptureEnabled else {
+    return 1  // Already capturing
+  }
+
+  // Ensure the event tap is running
+  guard ensureKeyboardEventTapRunning() else {
+    return 0
+  }
+
+  isKeyboardCaptureEnabled = true
+
+  return 1
+}
+
+/// Stops capturing keyboard events (but keeps the event tap running for double-escape detection).
+/// Returns 1 on success, 0 on failure.
+@_cdecl("accessibility_stop_keyboard_capture")
+public func accessibility_stop_keyboard_capture() -> Int32 {
+  guard isKeyboardCaptureEnabled else {
+    return 1  // Already stopped
+  }
+
+  // Just toggle the flag - keep the event tap running so we can still detect double-escape
+  isKeyboardCaptureEnabled = false
+
+  return 1
+}
+
+/// Completely stops and removes the keyboard event tap.
+/// Call this when shutting down the observer.
+func stopKeyboardEventTap() {
+  isKeyboardCaptureEnabled = false
+
+  // Disable and remove the event tap
+  if let eventTap = keyboardEventTap {
+    CGEvent.tapEnable(tap: eventTap, enable: false)
+
+    if let runLoopSource = keyboardRunLoopSource, let runLoop = keyboardCaptureRunLoop {
+      CFRunLoopRemoveSource(runLoop, runLoopSource, .commonModes)
+    }
+  }
+
+  keyboardEventTap = nil
+  keyboardRunLoopSource = nil
+  keyboardCaptureRunLoop = nil
+}
+
+/// Checks if keyboard capture is currently enabled.
+/// Returns 1 if enabled, 0 otherwise.
+@_cdecl("accessibility_is_keyboard_capture_enabled")
+public func accessibility_is_keyboard_capture_enabled() -> Int32 {
+  return isKeyboardCaptureEnabled ? 1 : 0
 }
