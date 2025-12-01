@@ -1,3 +1,5 @@
 .DS_Store
 node_modules
 libaccessibility.dylib
+log.txt
+neovim-node-client.txt
