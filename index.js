@@ -4,6 +4,31 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { attach } = require("neovim");
 
+// Logging utility that writes to log.txt with timestamps
+const logFilePath = path.join(__dirname, "log.txt");
+
+function log(...args) {
+	const timestamp = new Date().toISOString();
+	const message = args
+		.map((arg) =>
+			typeof arg === "object" ? JSON.stringify(arg, null, 2) : String(arg),
+		)
+		.join(" ");
+	const logLine = `[${timestamp}] ${message}\n`;
+	fs.appendFileSync(logFilePath, logLine);
+}
+
+log.error = (...args) => {
+	const timestamp = new Date().toISOString();
+	const message = args
+		.map((arg) =>
+			typeof arg === "object" ? JSON.stringify(arg, null, 2) : String(arg),
+		)
+		.join(" ");
+	const logLine = `[${timestamp}] ERROR: ${message}\n`;
+	fs.appendFileSync(logFilePath, logLine);
+};
+
 // Load the dynamic library
 const libPath = path.join(__dirname, "libaccessibility.dylib");
 let lib;
@@ -46,6 +71,9 @@ const accessibility_start_keyboard_capture = lib.func(
 const accessibility_stop_keyboard_capture = lib.func(
 	"int accessibility_stop_keyboard_capture()",
 );
+const accessibility_set_focused_element_text = lib.func(
+	"int accessibility_set_focused_element_text(const char*)",
+);
 
 /**
  * Reads a C string from a pointer and frees it
@@ -83,6 +111,37 @@ function getFocusedElementInfo() {
 	} catch {
 		return null;
 	}
+}
+
+const SET_TEXT_ERRORS = {
+	"-1": "Text parameter is null",
+	"-2": "No focused element found",
+	"-3": "Element is not text-editable",
+	"-4": "Value attribute is not settable",
+};
+
+/**
+ * Set the text value of the currently focused text input element
+ * @param {string} text - The text to set
+ * @returns {boolean} - true if the text was set successfully, false otherwise
+ */
+function setFocusedElementText(text) {
+	if (typeof text !== "string") {
+		return false;
+	}
+	const result = accessibility_set_focused_element_text(text);
+	if (result === 1) {
+		return true;
+	}
+	const errorMsg = SET_TEXT_ERRORS[String(result)];
+	if (errorMsg) {
+		log.error(`setFocusedElementText failed: ${errorMsg}`);
+	} else if (result <= -100) {
+		log.error(`setFocusedElementText failed: AXError code ${-(result + 100)}`);
+	} else {
+		log.error(`setFocusedElementText failed: Unknown error ${result}`);
+	}
+	return false;
 }
 
 /**
@@ -404,23 +463,23 @@ async function onBufferLinesChanged(buffer, _tick, _start, _end, _data) {
 	// Get all lines from the buffer to write the full content
 	const lines = await buffer.lines;
 	const text = lines.join("\n");
-	console.log(text);
+	setFocusedElementText(text);
 }
 
 async function main() {
 	const nvim = attach({ socket: "/tmp/nvim.sock" });
 
-	console.log("Checking accessibility permissions...");
+	log("Checking accessibility permissions...");
 
 	if (!checkPermissions()) {
-		console.error("❌ Accessibility permissions not granted.");
-		console.error(
+		log.error("❌ Accessibility permissions not granted.");
+		log.error(
 			"   Please enable in: System Settings > Privacy & Security > Accessibility",
 		);
 		process.exit(1);
 	}
 
-	console.log("✅ Accessibility permissions granted\n");
+	log("✅ Accessibility permissions granted\n");
 
 	// Get the current focused element
 	const current = getFocusedElementInfo();
@@ -444,11 +503,9 @@ async function main() {
 	// Listen for focus change events
 	observer.on("focusChanged", async (info) => {
 		if (info.isTextEditable) {
-			console.log(
-				`📝 Text field focused: ${info.roleDescription} (capturing input)`,
-			);
+			log(`📝 Text field focused: ${info.roleDescription} (capturing input)`);
 		} else {
-			console.log(
+			log(
 				`👆 Non-text element focused: ${info.roleDescription} (input passthrough)`,
 			);
 		}
@@ -490,40 +547,40 @@ async function main() {
 			try {
 				await nvim.input(nvimInput);
 			} catch (err) {
-				console.error("Failed to send key to Neovim:", err.message);
+				log.error("Failed to send key to Neovim:", err.message);
 			}
 		}
 	});
 
 	observer.on("error", (err) => {
-		console.error("Error:", err.message);
+		log.error("Error:", err.message);
 	});
 
 	observer.on("started", () => {
-		console.log("👀 Started observing focus and text changes...");
-		console.log("   Switch between apps and UI elements to see focus events.");
-		console.log("   Type in a text field to see text change events.");
-		console.log("   Press left Command twice to toggle keyboard capture.");
-		console.log("   Press Ctrl+C to exit.\n");
+		log("👀 Started observing focus and text changes...");
+		log("   Switch between apps and UI elements to see focus events.");
+		log("   Type in a text field to see text change events.");
+		log("   Press left Command twice to toggle keyboard capture.");
+		log("   Press Ctrl+C to exit.\n");
 	});
 
 	observer.on("keyboardCaptureEnabled", () => {
-		console.log("⌨️  Keyboard capture enabled - all input goes to Neovim");
+		log("⌨️  Keyboard capture enabled - all input goes to Neovim");
 	});
 
 	observer.on("keyboardCaptureDisabled", () => {
-		console.log("⌨️  Keyboard capture disabled");
+		log("⌨️  Keyboard capture disabled");
 	});
 
 	observer.on("stopped", () => {
-		console.log("🛑 Stopped observing");
+		log("🛑 Stopped observing");
 	});
 
 	// Start observing
 	try {
 		await observer.start();
 	} catch (err) {
-		console.error("Failed to start observer:", err.message);
+		log.error("Failed to start observer:", err.message);
 		process.exit(1);
 	}
 
@@ -531,12 +588,12 @@ async function main() {
 	try {
 		observer.enableKeyboardCapture();
 	} catch (err) {
-		console.error("Failed to enable keyboard capture:", err.message);
+		log.error("Failed to enable keyboard capture:", err.message);
 	}
 
 	// Graceful shutdown
 	process.on("SIGINT", () => {
-		console.log("\n");
+		log("\n");
 		observer.stop();
 		process.exit(0);
 	});

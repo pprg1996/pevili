@@ -892,3 +892,75 @@ func stopKeyboardEventTap() {
 public func accessibility_is_keyboard_capture_enabled() -> Int32 {
   return isKeyboardCaptureEnabled ? 1 : 0
 }
+
+/// Sets the text value of the currently focused text input element.
+/// Returns:
+///   1 on success
+///  -1 if text parameter is null
+///  -2 if no focused element found
+///  -3 if element is not text-editable (role check failed)
+///  -4 if value attribute is not settable
+///  -5 if setting the value failed (with error code in lower bits)
+@_cdecl("accessibility_set_focused_element_text")
+public func accessibility_set_focused_element_text(_ text: UnsafePointer<CChar>?) -> Int32 {
+  guard let text = text else {
+    return -1
+  }
+
+  let textString = String(cString: text)
+
+  // Try to get the focused element - first from system-wide query, then fall back to tracked element
+  var targetElement: AXUIElement?
+
+  // Try system-wide focused element first
+  let systemWideElement = AXUIElementCreateSystemWide()
+  if let focusedElement: AXUIElement = attributeValue(
+    for: kAXFocusedUIElementAttribute as String,
+    from: systemWideElement)
+  {
+    targetElement = resolveFocusedElement(element: focusedElement)
+  }
+
+  // Fall back to the tracked focused element from the observer
+  if targetElement == nil, let tracked = currentFocusedElement {
+    targetElement = tracked
+  }
+
+  guard let element = targetElement else {
+    return -2
+  }
+
+  // Check if this element is text-editable
+  let role: String = attributeValue(for: kAXRoleAttribute as String, from: element) ?? ""
+  let isEditable =
+    textEditableRoles.contains(role)
+    || (attributeValue(for: "AXEditable" as String, from: element) as Bool? ?? false)
+
+  guard isEditable else {
+    return -3
+  }
+
+  // Check if the value attribute is settable
+  var isSettable: DarwinBoolean = false
+  let settableError = AXUIElementIsAttributeSettable(
+    element,
+    kAXValueAttribute as CFString,
+    &isSettable)
+
+  guard settableError == .success, isSettable.boolValue else {
+    return -4
+  }
+
+  // Set the value
+  let setError = AXUIElementSetAttributeValue(
+    element,
+    kAXValueAttribute as CFString,
+    textString as CFTypeRef)
+
+  if setError == .success {
+    return 1
+  } else {
+    // Return negative value with error code
+    return -100 - Int32(setError.rawValue)
+  }
+}
