@@ -74,6 +74,9 @@ const accessibility_stop_keyboard_capture = lib.func(
 const accessibility_set_focused_element_text = lib.func(
 	"int accessibility_set_focused_element_text(const char*)",
 );
+const accessibility_set_focused_element_selected_text_range = lib.func(
+	"int accessibility_set_focused_element_selected_text_range(int, int)",
+);
 
 /**
  * Reads a C string from a pointer and frees it
@@ -141,6 +144,24 @@ function setFocusedElementText(text) {
 	} else {
 		log.error(`setFocusedElementText failed: Unknown error ${result}`);
 	}
+	return false;
+}
+
+/**
+ * Set the selected text range (cursor position) of the currently focused text input element
+ * @param {number} location - Character offset from start of text
+ * @param {number} length - Length of selection (0 for just cursor position)
+ * @returns {boolean} - true if set successfully, false otherwise
+ */
+function setFocusedElementSelectedTextRange(location, length = 0) {
+	const result = accessibility_set_focused_element_selected_text_range(
+		location,
+		length,
+	);
+	if (result === 1) {
+		return true;
+	}
+	log.error(`setFocusedElementSelectedTextRange failed: error code ${result}`);
 	return false;
 }
 
@@ -302,17 +323,20 @@ class AccessibilityObserver extends EventEmitter {
 					const data = JSON.parse(str);
 					const { eventType } = data;
 
-					// Emit keyboard events by their type, everything else as focusChanged
+					// Emit keyboard events by their type
 					const keyboardEvents = [
 						"keyDown",
 						"keyUp",
 						"modifierDown",
 						"modifierUp",
 					];
-					this.emit(
-						keyboardEvents.includes(eventType) ? eventType : "focusChanged",
-						data,
-					);
+					if (keyboardEvents.includes(eventType)) {
+						this.emit(eventType, data);
+					} else if (eventType === "selectionChanged") {
+						this.emit("selectionChanged", data);
+					} else {
+						this.emit("focusChanged", data);
+					}
 				} catch (e) {
 					this.emit("error", new Error(`Failed to parse event: ${e.message}`));
 				}
@@ -452,18 +476,84 @@ function keyEventToNvimInput(event) {
 }
 
 /**
- * Called when the Neovim buffer content changes
- * @param {Buffer} buffer - The buffer that changed
- * @param {number} _tick - The changedtick value (unused)
- * @param {number} _start - Start line of the change (unused)
- * @param {number} _end - End line of the change (unused)
- * @param {string[]} _data - The new lines in the changed range (unused)
+ * Convert a character offset to line and column position
+ * @param {string} text - The full text content
+ * @param {number} offset - Character offset from start of text
+ * @returns {{line: number, col: number}} - 1-indexed line and 0-indexed column
  */
-async function onBufferLinesChanged(buffer, _tick, _start, _end, _data) {
-	// Get all lines from the buffer to write the full content
-	const lines = await buffer.lines;
-	const text = lines.join("\n");
-	setFocusedElementText(text);
+function offsetToLineCol(text, offset) {
+	let line = 1;
+	let col = 0;
+	let currentOffset = 0;
+
+	for (let i = 0; i < text.length && currentOffset < offset; i++) {
+		if (text[i] === "\n") {
+			line++;
+			col = 0;
+		} else {
+			col++;
+		}
+		currentOffset++;
+	}
+
+	return { line, col };
+}
+
+/**
+ * Convert a line and column position to character offset
+ * @param {string[]} lines - Array of lines (from buffer)
+ * @param {number} line - 1-indexed line number
+ * @param {number} col - 0-indexed column number
+ * @returns {number} - Character offset from start of text
+ */
+function lineColToOffset(lines, line, col) {
+	let offset = 0;
+
+	// Add lengths of all lines before the target line (plus 1 for each newline)
+	for (let i = 0; i < line - 1 && i < lines.length; i++) {
+		offset += lines[i].length + 1; // +1 for newline
+	}
+
+	// Add the column offset within the target line
+	offset += col;
+
+	return offset;
+}
+
+/**
+ * Creates a handler for buffer line changes that restores cursor position
+ * @param {object} nvim - The Neovim client instance
+ * @param {object} observer - The AccessibilityObserver instance to check capture state
+ * @returns {Function} - The handler function
+ */
+function createBufferLinesChangedHandler(nvim, observer) {
+	return async function onBufferLinesChanged(
+		buffer,
+		_tick,
+		_start,
+		_end,
+		_data,
+	) {
+		// Only sync buffer changes to UI when keyboard capture is enabled
+		if (!observer.isKeyboardCaptureEnabled) {
+			return;
+		}
+
+		// Get all lines from the buffer to write the full content
+		const lines = await buffer.lines;
+		const text = lines.join("\n");
+
+		// Get the current cursor position from Neovim before setting text
+		const win = await nvim.window;
+		const [line, col] = await win.cursor;
+
+		// Set the text in the UI
+		setFocusedElementText(text);
+
+		// Convert Neovim cursor position to character offset and restore it
+		const offset = lineColToOffset(lines, line, col);
+		setFocusedElementSelectedTextRange(offset, 0);
+	};
 }
 
 async function main() {
@@ -488,12 +578,12 @@ async function main() {
 		await buf.setLines(current.text?.split("\n") ?? [], { start: 0, end: -1 });
 	}
 
-	// Subscribe to buffer change events using the neovim-node-client's buffer.listen API
-	const buf = await nvim.buffer;
-	buf.listen("lines", onBufferLinesChanged);
-
 	// Create an observer for real-time focus changes
 	const observer = new AccessibilityObserver();
+
+	// Subscribe to buffer change events using the neovim-node-client's buffer.listen API
+	const buf = await nvim.buffer;
+	buf.listen("lines", createBufferLinesChangedHandler(nvim, observer));
 
 	// Track left Command key presses for double-tap toggle
 	let lastLeftCommandTime = 0;
@@ -513,6 +603,54 @@ async function main() {
 		if (info.text !== null) {
 			const buf = await nvim.buffer;
 			await buf.setLines(info.text?.split("\n") ?? [], { start: 0, end: -1 });
+		}
+	});
+
+	// Listen for selection change events and sync to Neovim
+	observer.on("selectionChanged", async (info) => {
+		const { selectedTextRange, text } = info;
+
+		// Only handle if we have both selection range and text content
+		if (!selectedTextRange || text === null || text === undefined) {
+			return;
+		}
+
+		const { location, length } = selectedTextRange;
+
+		// Convert character offsets to line/column positions
+		const startPos = offsetToLineCol(text, location);
+		const endPos = offsetToLineCol(text, location + length);
+
+		try {
+			if (length === 0) {
+				// No selection, just cursor position - exit visual mode if in it and move cursor
+				const mode = await nvim.mode;
+				if (mode.mode === "v" || mode.mode === "V" || mode.mode === "\x16") {
+					await nvim.input("<Esc>");
+				}
+				const win = await nvim.window;
+				win.cursor = [startPos.line, startPos.col];
+			} else {
+				// There's a selection - enter visual mode and select the range
+				// First, ensure we're in normal mode
+				const mode = await nvim.mode;
+				if (mode.mode !== "n") {
+					await nvim.input("<Esc>");
+				}
+
+				// Move cursor to start position
+				const win = await nvim.window;
+				win.cursor = [startPos.line, startPos.col];
+
+				// Enter visual mode
+				await nvim.input("v");
+
+				// Move to end position (end is exclusive, so subtract 1 from column if possible)
+				const endCol = endPos.col > 0 ? endPos.col - 1 : endPos.col;
+				win.cursor = [endPos.line, endCol];
+			}
+		} catch (err) {
+			log.error("Failed to sync selection to Neovim:", err.message);
 		}
 	});
 

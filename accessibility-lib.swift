@@ -111,6 +111,27 @@ func getTextFromElement(_ element: AXUIElement) -> String? {
   return nil
 }
 
+/// Gets the selected text range from an accessibility element.
+/// Returns a dictionary with "location" and "length" keys, or nil if no selection.
+func getSelectedTextRangeFromElement(_ element: AXUIElement) -> [String: Int]? {
+  var rangeValue: CFTypeRef?
+  let error = AXUIElementCopyAttributeValue(
+    element,
+    kAXSelectedTextRangeAttribute as CFString,
+    &rangeValue)
+
+  guard error == .success, let rangeRef = rangeValue else {
+    return nil
+  }
+
+  var range = CFRange(location: 0, length: 0)
+  if AXValueGetValue(rangeRef as! AXValue, .cfRange, &range) {
+    return ["location": range.location, "length": range.length]
+  }
+
+  return nil
+}
+
 /// Gets information about a focused element and returns it as a dictionary.
 func getFocusedElementInfoDict(element: AXUIElement?) -> [String: Any]? {
   var targetElement: AXUIElement
@@ -158,6 +179,11 @@ func getFocusedElementInfoDict(element: AXUIElement?) -> [String: Any]? {
     result["text"] = text
   }
 
+  // Add selected text range if available
+  if let selectedRange = getSelectedTextRangeFromElement(targetElement) {
+    result["selectedTextRange"] = selectedRange
+  }
+
   if let appInfo = appInfo {
     result["app"] = appInfo
   }
@@ -175,6 +201,7 @@ var notificationObservers: [NSObjectProtocol] = []
 // Track the currently focused element for value change observation
 var currentFocusedElement: AXUIElement?
 var valueChangeObserver: AXObserver?
+var selectionChangeObserver: AXObserver?
 
 // Thread-based observation
 var observerThread: Thread?
@@ -346,6 +373,19 @@ func valueChangedCallback(
   }
 }
 
+// Callback function for selection changes on the focused element
+func selectedTextChangedCallback(
+  observer: AXObserver, element: AXUIElement, notification: CFString,
+  refcon: UnsafeMutableRawPointer?
+) {
+  // Emit the updated element info when its selection changes
+  if let info = getFocusedElementInfoDict(element: element) {
+    var infoWithType = info
+    infoWithType["eventType"] = "selectionChanged"
+    emitFocusInfo(infoWithType)
+  }
+}
+
 // Start observing value changes on a specific element
 func startObservingValueChanges(for element: AXUIElement) {
   // Stop any existing value change observation
@@ -358,34 +398,57 @@ func startObservingValueChanges(for element: AXUIElement) {
     return
   }
 
-  var observer: AXObserver?
-  let callback: AXObserverCallback = valueChangedCallback
-
   // Create an observer for value changes
-  let error = AXObserverCreate(pid, callback, &observer)
-  guard error == .success, let obs = observer else {
+  var valueObserver: AXObserver?
+  let valueCallback: AXObserverCallback = valueChangedCallback
+  let valueError = AXObserverCreate(pid, valueCallback, &valueObserver)
+  guard valueError == .success, let valObs = valueObserver else {
     return
   }
 
   // Add notification for value changes
-  let notifError = AXObserverAddNotification(
-    obs,
+  let valueNotifError = AXObserverAddNotification(
+    valObs,
     element,
     kAXValueChangedNotification as CFString,
     nil)
 
-  guard notifError == .success else {
+  guard valueNotifError == .success else {
     return
   }
 
   // Add to the observer thread's run loop
   if let runLoop = observerRunLoop {
-    let runLoopSource = AXObserverGetRunLoopSource(obs)
+    let runLoopSource = AXObserverGetRunLoopSource(valObs)
     CFRunLoopAddSource(runLoop, runLoopSource, .defaultMode)
   }
 
-  // Store the observer and element
-  valueChangeObserver = obs
+  // Store the value change observer
+  valueChangeObserver = valObs
+
+  // Create an observer for selection changes
+  var selObserver: AXObserver?
+  let selCallback: AXObserverCallback = selectedTextChangedCallback
+  let selError = AXObserverCreate(pid, selCallback, &selObserver)
+  if selError == .success, let selObs = selObserver {
+    // Add notification for selected text changes
+    let selNotifError = AXObserverAddNotification(
+      selObs,
+      element,
+      kAXSelectedTextChangedNotification as CFString,
+      nil)
+
+    if selNotifError == .success {
+      // Add to the observer thread's run loop
+      if let runLoop = observerRunLoop {
+        let runLoopSource = AXObserverGetRunLoopSource(selObs)
+        CFRunLoopAddSource(runLoop, runLoopSource, .defaultMode)
+      }
+      selectionChangeObserver = selObs
+    }
+  }
+
+  // Store the element
   currentFocusedElement = element
 }
 
@@ -396,6 +459,13 @@ func stopObservingValueChanges() {
     CFRunLoopRemoveSource(runLoop, runLoopSource, .defaultMode)
   }
   valueChangeObserver = nil
+
+  if let obs = selectionChangeObserver, let runLoop = observerRunLoop {
+    let runLoopSource = AXObserverGetRunLoopSource(obs)
+    CFRunLoopRemoveSource(runLoop, runLoopSource, .defaultMode)
+  }
+  selectionChangeObserver = nil
+
   currentFocusedElement = nil
 }
 
@@ -961,6 +1031,77 @@ public func accessibility_set_focused_element_text(_ text: UnsafePointer<CChar>?
     return 1
   } else {
     // Return negative value with error code
+    return -100 - Int32(setError.rawValue)
+  }
+}
+
+/// Sets the selected text range (cursor position) of the currently focused text input element.
+/// If length is 0, this just sets the cursor position.
+/// Returns:
+///   1 on success
+///  -1 if no focused element found
+///  -2 if element is not text-editable
+///  -3 if selected text range attribute is not settable
+///  -4 if setting the range failed
+@_cdecl("accessibility_set_focused_element_selected_text_range")
+public func accessibility_set_focused_element_selected_text_range(
+  _ location: Int32, _ length: Int32
+) -> Int32 {
+  // Try to get the focused element
+  var targetElement: AXUIElement?
+
+  let systemWideElement = AXUIElementCreateSystemWide()
+  if let focusedElement: AXUIElement = attributeValue(
+    for: kAXFocusedUIElementAttribute as String,
+    from: systemWideElement)
+  {
+    targetElement = resolveFocusedElement(element: focusedElement)
+  }
+
+  if targetElement == nil, let tracked = currentFocusedElement {
+    targetElement = tracked
+  }
+
+  guard let element = targetElement else {
+    return -1
+  }
+
+  // Check if this element is text-editable
+  let role: String = attributeValue(for: kAXRoleAttribute as String, from: element) ?? ""
+  let isEditable =
+    textEditableRoles.contains(role)
+    || (attributeValue(for: "AXEditable" as String, from: element) as Bool? ?? false)
+
+  guard isEditable else {
+    return -2
+  }
+
+  // Check if the selected text range attribute is settable
+  var isSettable: DarwinBoolean = false
+  let settableError = AXUIElementIsAttributeSettable(
+    element,
+    kAXSelectedTextRangeAttribute as CFString,
+    &isSettable)
+
+  guard settableError == .success, isSettable.boolValue else {
+    return -3
+  }
+
+  // Create a CFRange and wrap it in an AXValue
+  var range = CFRange(location: Int(location), length: Int(length))
+  guard let rangeValue = AXValueCreate(.cfRange, &range) else {
+    return -4
+  }
+
+  // Set the selected text range
+  let setError = AXUIElementSetAttributeValue(
+    element,
+    kAXSelectedTextRangeAttribute as CFString,
+    rangeValue)
+
+  if setError == .success {
+    return 1
+  } else {
     return -100 - Int32(setError.rawValue)
   }
 }
