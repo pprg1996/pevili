@@ -392,6 +392,21 @@ function keyEventToNvimInput(event) {
 	return prefix ? `<${prefix}${key}>` : key;
 }
 
+/**
+ * Called when the Neovim buffer content changes
+ * @param {Buffer} buffer - The buffer that changed
+ * @param {number} _tick - The changedtick value (unused)
+ * @param {number} _start - Start line of the change (unused)
+ * @param {number} _end - End line of the change (unused)
+ * @param {string[]} _data - The new lines in the changed range (unused)
+ */
+async function onBufferLinesChanged(buffer, _tick, _start, _end, _data) {
+	// Get all lines from the buffer to write the full content
+	const lines = await buffer.lines;
+	const text = lines.join("\n");
+	console.log(text);
+}
+
 async function main() {
 	const nvim = attach({ socket: "/tmp/nvim.sock" });
 
@@ -413,6 +428,10 @@ async function main() {
 		const buf = await nvim.buffer;
 		await buf.setLines(current.text?.split("\n") ?? [], { start: 0, end: -1 });
 	}
+
+	// Subscribe to buffer change events using the neovim-node-client's buffer.listen API
+	const buf = await nvim.buffer;
+	buf.listen("lines", onBufferLinesChanged);
 
 	// Create an observer for real-time focus changes
 	const observer = new AccessibilityObserver();
